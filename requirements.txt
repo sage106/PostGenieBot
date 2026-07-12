@@ -1,0 +1,10 @@
+fastapi
+uvicorn
+python-telegram-bot
+google-generativeai
+fal-client
+cloudinary
+supabase
+python-dotenv
+requests
+Pillow
