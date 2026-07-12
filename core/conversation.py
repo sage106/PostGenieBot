@@ -84,6 +84,10 @@ async def handle_message(telegram_id, message_text):
     session = get_session(telegram_id)
     state = session["state"] if session else "idle"
 
+    # ── AWAITING IMAGE INTENT — user answering what they want with the image ──
+    if state == "awaiting_image_intent":
+        return await handle_image_intent(telegram_id, user, message_text, session)
+
     # ── AWAITING CLARIFICATION — user answering our questions ──
     if state == "awaiting_clarification":
         return await handle_clarification(telegram_id, user, message_text, session)
@@ -279,7 +283,6 @@ async def handle_feedback(telegram_id, user, feedback, session):
                 user_id=user["id"],
                 state="awaiting_approval",
                 last_image_url=None,
-                last_image_path=new_image_path,
                 last_caption=caption,
                 last_hashtags=hashtags,
                 last_task_context=json.dumps(task)
@@ -363,13 +366,12 @@ async def generate_with_confirmation(telegram_id, user, full_prompt, original_pr
 
     caption, hashtags = generate_caption_and_hashtags(full_prompt, task=task)
 
-    # Store local image path in session — used only until user confirms
+    # Store session — image_path is NOT stored in DB (local file, sent immediately)
     update_session(
         telegram_id,
         user_id=user["id"],
         state="awaiting_approval",
         last_image_url=None,
-        last_image_path=result["image_path"],
         last_caption=caption,
         last_hashtags=hashtags,
         last_prompt=full_prompt,
@@ -440,7 +442,8 @@ async def handle_callback(telegram_id, callback_data):
 
 
 async def handle_image_reference(telegram_id, image_path, extra_request=""):
-    """Handle when user sends a reference image to base the poster on."""
+    """Handle when user sends a reference image.
+    Instead of immediately generating, save the image and ask what they want."""
     user = get_user_by_telegram_id(telegram_id)
 
     if not user:
@@ -465,20 +468,72 @@ async def handle_image_reference(telegram_id, image_path, extra_request=""):
             )
         }
 
-    # analyze the reference image using Gemini Vision
-    task = analyze_reference_image(image_path, extra_request)
+    # Save ref image path inside task_context JSON — no new DB column needed
+    task_context = json.dumps({
+        "_ref_image_path": image_path,
+        "_extra_request": extra_request or ""
+    })
 
-    # if user added extra requests, merge them into the task offer/theme
-    if extra_request and not task.get("offer"):
-        task["offer"] = extra_request
+    update_session(
+        telegram_id,
+        user_id=user["id"],
+        state="awaiting_image_intent",
+        last_task_context=task_context,
+        last_original_prompt=extra_request or ""
+    )
+
+    return {
+        "type": "text",
+        "content": (
+            "Got your image! 📸 What would you like me to do with it?\n\n"
+            "Tell me what you need, for example:\n"
+            "- \"Create a poster in this style for my bakery\"\n"
+            "- \"Use this as a reference and make a Diwali offer poster\"\n"
+            "- \"Make a similar poster for my salon with 30% off\"\n"
+            "- \"Create a promotional poster inspired by this image\"\n\n"
+            "Just describe what you want and I'll get started!"
+        )
+    }
+
+
+async def handle_image_intent(telegram_id, user, user_intent, session):
+    """User told us what they want done with the reference image. Now generate."""
+
+    # Read ref image path from task_context JSON
+    try:
+        ctx = json.loads(session.get("last_task_context") or "{}")
+    except Exception:
+        ctx = {}
+
+    image_path = ctx.get("_ref_image_path", "")
+    extra_request = ctx.get("_extra_request", "") or session.get("last_original_prompt", "")
+
+    # Combine caption (if any) with the user's new intent message
+    combined_request = f"{extra_request} {user_intent}".strip() if extra_request else user_intent
+
+    # Analyze the reference image using Gemini Vision with the user's intent
+    task = analyze_reference_image(image_path, combined_request)
+
+    # Merge the user's intent into the task offer/theme if not already set
+    if combined_request and not task.get("offer"):
+        task["offer"] = combined_request
 
     confirmation = build_confirmation_message(task)
     full_prompt = build_image_prompt(task)
-    original_prompt = extra_request or "reference image based poster"
+    original_prompt = combined_request or "reference image based poster"
 
-    return await generate_with_confirmation(
+    result = await generate_with_confirmation(
         telegram_id, user, full_prompt, original_prompt, task, confirmation
     )
+
+    # Clean up the reference image now that generation is complete
+    if image_path and os.path.exists(image_path):
+        try:
+            os.remove(image_path)
+        except Exception:
+            pass
+
+    return result
 
 
 def format_questions(questions):

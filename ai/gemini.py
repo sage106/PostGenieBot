@@ -4,11 +4,40 @@ from dotenv import load_dotenv
 import os
 import re
 import json
+import time
 import requests
 
 load_dotenv()
 
 client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
+
+
+def gemini_call(model, **kwargs):
+    """Wrapper around client.models.generate_content with automatic retry on 429.
+    Reads the retryDelay from the error response and waits exactly that long.
+    Falls back to exponential backoff if no delay is specified."""
+    MAX_RETRIES = 5
+    delay = 5  # seconds, starting fallback
+
+    for attempt in range(1, MAX_RETRIES + 1):
+        try:
+            return client.models.generate_content(model=model, **kwargs)
+        except Exception as e:
+            err_str = str(e)
+            if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
+                # Try to extract retryDelay from the error message
+                import re as _re
+                match = _re.search(r"retryDelay.*?(\d+)s", err_str)
+                wait = int(match.group(1)) + 2 if match else delay
+                if attempt < MAX_RETRIES:
+                    print(f"[gemini] Rate limited. Waiting {wait}s then retrying (attempt {attempt}/{MAX_RETRIES})...")
+                    time.sleep(wait)
+                    delay = min(delay * 2, 60)  # exponential backoff cap at 60s
+                else:
+                    print(f"[gemini] Rate limit: max retries reached. Giving up.")
+                    raise
+            else:
+                raise  # non-rate-limit errors bubble up immediately
 
 # noise words to strip from prompts
 NOISE_WORDS = [
@@ -32,7 +61,7 @@ def compress_prompt(prompt):
         return cleaned if cleaned else prompt
     
     try:
-        response = client.models.generate_content(
+        response = gemini_call(
             model="gemini-2.5-flash",
             contents=f"""
             Compress this image request into a short, clear prompt (max 80 words).
@@ -87,7 +116,7 @@ def analyze_prompt(prompt, accumulated_context="", existing_task=None):
         if existing_task:
             task_status = json.dumps(existing_task)
         
-        response = client.models.generate_content(
+        response = gemini_call(
             model="gemini-2.5-flash",
             contents=f"""
             You are an assistant that generates professional promotional posters
@@ -188,7 +217,7 @@ def analyze_reference_image(image_path, extra_request=""):
         if extra_request and extra_request.strip():
             extra_part = f"\n\nThe user also wants these specific changes/additions: \"{extra_request.strip()}\""
 
-        response = client.models.generate_content(
+        response = gemini_call(
             model="gemini-2.5-flash",
             contents=[
                 img,
@@ -294,7 +323,7 @@ def build_image_prompt(task):
             
         details_str = ", ".join(details)
         
-        response = client.models.generate_content(
+        response = gemini_call(
             model="gemini-2.5-flash",
             contents=f"""
             You are a professional art director and prompt engineer for state-of-the-art AI image generators.
@@ -341,7 +370,7 @@ def refine_prompt(user_prompt):
     """Refine a user prompt into a vivid image generation prompt."""
     compressed = compress_prompt(user_prompt)
     try:
-        response = client.models.generate_content(
+        response = gemini_call(
             model="gemini-2.5-flash",
             contents=f"""
             Convert this into a detailed image generation prompt for a 
@@ -363,7 +392,7 @@ def refine_prompt(user_prompt):
 def merge_prompt_with_feedback(original_prompt, feedback):
     """Merge original prompt with user feedback. Strictly preserves original subject."""
     try:
-        response = client.models.generate_content(
+        response = gemini_call(
             model="gemini-2.5-flash",
             contents=f"""
             You are a prompt engineer for image generation.
@@ -398,7 +427,7 @@ def check_image_quality(image_url, original_prompt):
     try:
         img_bytes = requests.get(image_url).content
 
-        response = client.models.generate_content(
+        response = gemini_call(
             model="gemini-2.5-flash",
             contents=[
                 types.Part.from_bytes(
@@ -471,7 +500,7 @@ def generate_caption_and_hashtags(prompt, task=None):
         else:
             business_details = f"Image description: {prompt}"
 
-        response = client.models.generate_content(
+        response = gemini_call(
             model="gemini-2.5-flash",
             contents=f"""
             You are an elite social media copywriter and marketing expert.
@@ -520,7 +549,7 @@ def classify_feedback(feedback):
     """Classify user feedback to check if it only requests text/overlay changes.
     Returns True if it's text-only (no image generation needed), False otherwise."""
     try:
-        response = client.models.generate_content(
+        response = gemini_call(
             model="gemini-2.5-flash",
             contents=f"""
             Analyze the user feedback for a promotional poster and classify if they are ONLY asking to change/edit/remove/add text content (such as shop name, offer percentage, tagline, business name, or location text).
@@ -552,7 +581,7 @@ def extract_text_changes(feedback, existing_task):
     by merging it with the existing task details."""
     try:
         task_str = json.dumps(existing_task)
-        response = client.models.generate_content(
+        response = gemini_call(
             model="gemini-2.5-flash",
             contents=f"""
             Given the existing poster details:
@@ -593,7 +622,7 @@ def analyze_overlay_layout(image_path):
         import PIL.Image
         img = PIL.Image.open(image_path)
         
-        response = client.models.generate_content(
+        response = gemini_call(
             model="gemini-2.5-flash",
             contents=[
                 img,

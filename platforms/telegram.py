@@ -134,11 +134,6 @@ async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         action="typing"
     )
 
-    await update.message.reply_text(
-        "Got your reference image! Analyzing the style...\n"
-        "I'll create an improved version for you."
-    )
-
     # download the highest quality photo Telegram sends
     photo = update.message.photo[-1]
     file = await context.bot.get_file(photo.file_id)
@@ -153,20 +148,16 @@ async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    await context.bot.send_chat_action(
-        chat_id=update.effective_chat.id,
-        action="upload_photo"
-    )
-
+    # Pass image path to conversation handler.
+    # Note: do NOT delete the file here — handle_image_intent needs it later.
     try:
         response = await handle_image_reference(telegram_id, temp_ref_path, extra_request)
     except Exception as e:
         print(f"Error in handle_image_reference: {e}")
         await update.message.reply_text("Something went wrong. Please try again.")
-        return
-    finally:
         if os.path.exists(temp_ref_path):
             os.remove(temp_ref_path)
+        return
 
     if response["type"] == "text":
         await update.message.reply_text(response["content"])
